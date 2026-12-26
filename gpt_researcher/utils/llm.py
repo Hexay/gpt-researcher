@@ -64,6 +64,32 @@ def _cost_input(messages: list[dict[str, Any]]) -> str:
     return str([without_image_data(message) for message in messages])
 
 
+# "length" (OpenAI, Mistral, Ollama), "max_tokens" (Anthropic, Bedrock, Gemini in capitals),
+# "max_output_tokens" (OpenAI Responses API).
+_OUTPUT_LIMIT_REASONS = {"length", "max_tokens", "max_output_tokens"}
+
+# llm_kwargs can set the limit under the provider's own name, next to our max_tokens.
+_OUTPUT_LIMIT_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict")
+
+
+def _hit_output_limit(response_metadata: dict[str, Any] | None) -> bool:
+    metadata = response_metadata or {}
+    reasons = [metadata.get(key) for key in ("finish_reason", "stop_reason", "stopReason", "done_reason")]
+    reasons.append((metadata.get("incomplete_details") or {}).get("reason"))
+    return any(str(reason).lower() in _OUTPUT_LIMIT_REASONS for reason in reasons)
+
+
+def _double_output_limit(provider_kwargs: dict[str, Any], ceiling: int) -> bool:
+    """Double the output limit in place, up to ceiling. Returns False if there is no limit to raise."""
+    doubled = {
+        key: min(limit * 2, ceiling)
+        for key in _OUTPUT_LIMIT_KEYS
+        if isinstance(limit := provider_kwargs.get(key), int) and 0 < limit < ceiling
+    }
+    provider_kwargs.update(doubled)
+    return bool(doubled)
+
+
 async def create_chat_completion(
         messages: list[dict[str, str]],
         model: str | None = None,
@@ -94,6 +120,7 @@ async def create_chat_completion(
             budget is spent. Final report writing omits this callback.
         reasoning_effort (str, optional): Reasoning effort for OpenAI's reasoning models. Defaults to 'low'.
         max_attempts (int): Attempts before giving up. Streams to a websocket are never retried.
+            An empty answer that hit the output limit is retried once, with twice the limit.
         **kwargs: Additional keyword arguments.
     Returns:
         str: The response from the chat completion.
@@ -149,12 +176,13 @@ async def create_chat_completion(
         if base_url:
             provider_kwargs['openai_api_base'] = base_url
 
-    provider = get_llm(llm_provider, **provider_kwargs)
+    provider = original_provider = get_llm(llm_provider, **provider_kwargs)
     response = ""
     # create response
     if stream and websocket is not None:
         max_attempts = 1
     last_exception: Exception | None = None
+    limit_doubled = False
     for attempt in range(1, max_attempts + 1):
         if research_budget_exceeded and research_budget_exceeded():
             return ""
@@ -164,6 +192,8 @@ async def create_chat_completion(
             )
         except Exception as exc:
             last_exception = exc
+            # The model may not accept a doubled limit.
+            provider = original_provider
             logging.getLogger(__name__).warning(
                 f"LLM request failed (attempt {attempt}/{max_attempts}): {exc}"
             )
@@ -189,6 +219,26 @@ async def create_chat_completion(
         if not response:
             if research_budget_exceeded and research_budget_exceeded():
                 return ""
+            if _hit_output_limit(provider.last_response_metadata):
+                # The same request would most likely be billed and cut off again.
+                if (
+                    limit_doubled
+                    or attempt == max_attempts
+                    or not _double_output_limit(provider_kwargs, max_output_tokens)
+                ):
+                    message = (
+                        f"Failed to get response from {llm_provider} API: {model} reached its output token "
+                        "limit before writing any text. Raise FAST_TOKEN_LIMIT / SMART_TOKEN_LIMIT / "
+                        "STRATEGIC_TOKEN_LIMIT or lower REASONING_EFFORT."
+                    )
+                    logging.getLogger(__name__).error(message)
+                    raise RuntimeError(message)
+                limit_doubled = True
+                logging.getLogger(__name__).warning(
+                    "LLM reached its output token limit before writing any text. Retrying once with twice the limit."
+                )
+                provider = get_llm(llm_provider, **provider_kwargs)
+                continue
             last_exception = RuntimeError("Empty response from LLM provider")
             logging.getLogger(__name__).warning(
                 f"LLM returned empty response (attempt {attempt}/{max_attempts})"

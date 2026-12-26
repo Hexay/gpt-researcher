@@ -32,15 +32,26 @@ def make_skill(*, strategic_token_limit=8000):
 
 
 @pytest.mark.asyncio
-async def test_process_research_results_uses_configured_strategic_token_limit(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("method_name", "args"),
+    [
+        ("generate_search_queries", ("topic",)),
+        ("generate_research_plan", ("topic",)),
+        ("process_research_results", ("topic", "context")),
+    ],
+)
+async def test_deep_research_llm_calls_use_configured_strategic_token_limit(
+    monkeypatch, method_name, args
 ):
-    skill = make_skill(strategic_token_limit=8000)
+    skill = make_skill(strategic_token_limit=9000)
     captured = {}
 
     async def fake_create_chat_completion(**kwargs):
         captured.update(kwargs)
-        return '{"learnings": [], "followUpQuestions": []}'
+        return (
+            '{"queries": [], "questions": [], "learnings": [], '
+            '"followUpQuestions": []}'
+        )
 
     monkeypatch.setattr(
         deep_research_module,
@@ -48,9 +59,9 @@ async def test_process_research_results_uses_configured_strategic_token_limit(
         fake_create_chat_completion,
     )
 
-    await skill.process_research_results("topic", "context")
+    await getattr(skill, method_name)(*args)
 
-    assert captured["max_tokens"] == 8000
+    assert captured["max_tokens"] == 9000
 
 
 @pytest.mark.asyncio
